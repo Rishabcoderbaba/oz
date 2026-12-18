@@ -24,7 +24,7 @@ from telegram.ext import (
 # CONFIGURATION
 # =====================================
 
-BOT_TOKEN = "9144733180:AAHs3eQAfvc38gaXCTdIczG21QYzYzYC6x0"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 
 ADMIN_ID = 0
 
@@ -689,9 +689,9 @@ async def support(update, context):
 
 def main():
 
-    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN":
+    if not BOT_TOKEN:
 
-        raise ValueError("Please add your BotFather token.")
+        raise ValueError("Set the BOT_TOKEN environment variable to your BotFather token.")
 
     app = Application.builder().token(
         BOT_TOKEN
