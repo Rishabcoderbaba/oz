@@ -38,8 +38,10 @@ logging.basicConfig(level=logging.INFO)
 # DATABASE
 # =====================================
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 db = sqlite3.connect(
-    "users.db",
+    os.path.join(BASE_DIR, "users.db"),
     check_same_thread=False
 )
 
@@ -59,6 +61,14 @@ CREATE TABLE IF NOT EXISTS payments (
     amount INTEGER
 )
 """)
+
+# Older databases have a payments table without the "section" column.
+payment_columns = [
+    row[1] for row in db.execute("PRAGMA table_info(payments)")
+]
+
+if "section" not in payment_columns:
+    db.execute("ALTER TABLE payments ADD COLUMN section TEXT")
 
 db.commit()
 
@@ -130,6 +140,26 @@ def purchase_section(user_id, section):
         """,
         (user_id, section)
     )
+
+    db.commit()
+
+
+def record_payment(charge_id, user_id, section, amount):
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO payments
+        (charge_id, user_id, section, amount)
+        VALUES (?, ?, ?, ?)
+        """,
+        (charge_id, user_id, section, amount)
+    )
+
+    keys = list(SECTIONS) if section == "all" else [section]
+
+    for key in keys:
+
+        purchase_section(user_id, key)
 
     db.commit()
 
@@ -260,43 +290,158 @@ async def send_invoice(chat_id, section, context):
 
 async def send_pdf(chat_id, section, context):
 
-    filepath = SECTIONS[section]["file"]
+    name = SECTIONS[section]["name"]
 
-    if not os.path.isfile(filepath):
+    filepath = os.path.join(BASE_DIR, SECTIONS[section]["file"])
+
+    try:
+
+        with open(filepath, "rb") as pdf:
+
+            await context.bot.send_document(
+
+                chat_id=chat_id,
+
+                document=pdf,
+
+                caption=f"""
+🔥 ONEZYRA PREMIUM
+
+{name}
+
+Thank you for purchasing!
+""",
+
+                read_timeout=120,
+                write_timeout=120
+
+            )
+
+        return True
+
+    except Exception:
+
+        logging.exception("Sending %s to %s failed", section, chat_id)
+
+    try:
 
         await context.bot.send_message(
             chat_id,
-            f"⚠️ {SECTIONS[section]['name']} PDF is unavailable. Contact support."
+            f"⚠️ {name} PDF could not be sent. "
+            "Your purchase is safe. Send /restore to get it again."
         )
 
-        return False
+    except Exception:
 
-    with open(filepath, "rb") as pdf:
+        logging.exception("Could not notify %s", chat_id)
 
-        await context.bot.send_document(
-
-            chat_id=chat_id,
-
-            document=pdf,
-
-            caption=f"""
-🔥 ONEZYRA PREMIUM
-
-{SECTIONS[section]['name']}
-
-Thank you for purchasing!
-"""
-
-        )
-
-    return True
+    return False
 
 
 async def send_all_pdfs(chat_id, context):
 
+    results = []
+
     for section in SECTIONS:
 
-        await send_pdf(chat_id, section, context)
+        results.append(await send_pdf(chat_id, section, context))
+
+    return all(results)
+
+
+# =====================================
+# RESTORE PURCHASES FROM TELEGRAM
+# =====================================
+
+async def restore_purchases(user_id, context):
+
+    """Re-add this user's paid sections from Telegram's own Stars history."""
+
+    paid = {}
+    refunded = set()
+    offset = 0
+
+    while True:
+
+        page = (
+            await context.bot.get_star_transactions(
+                offset=offset, limit=100
+            )
+        ).transactions
+
+        for tx in page:
+
+            # A refund is an outgoing transaction with the same id.
+            if tx.receiver is not None:
+                refunded.add(tx.id)
+                continue
+
+            payload = getattr(tx.source, "invoice_payload", None) or ""
+            buyer = getattr(tx.source, "user", None)
+            parts = payload.split(":")
+
+            if (
+                buyer is not None
+                and buyer.id == user_id
+                and len(parts) == 3
+                and parts[0] == "onezyra"
+                and parts[1] == str(user_id)
+                and (parts[2] == "all" or parts[2] in SECTIONS)
+            ):
+                paid[tx.id] = (parts[2], tx.amount)
+
+        if len(page) < 100:
+            break
+
+        offset += len(page)
+
+    for charge_id, (section, amount) in paid.items():
+
+        if charge_id not in refunded:
+
+            record_payment(charge_id, user_id, section, amount)
+
+
+async def check_past_purchases(user_id, context):
+
+    """Before charging, make sure the user has not already paid."""
+
+    try:
+
+        await restore_purchases(user_id, context)
+
+    except Exception:
+
+        logging.exception("Could not check past purchases")
+
+
+async def restore(update, context):
+
+    user_id = update.effective_user.id
+
+    try:
+
+        await restore_purchases(user_id, context)
+
+    except Exception:
+
+        logging.exception("Restore lookup failed")
+
+    owned = [key for key in SECTIONS if is_purchased(user_id, key)]
+
+    if not owned:
+
+        await update.message.reply_text(
+            "No purchase found for this Telegram account."
+        )
+
+        return
+
+    await update.message.reply_text("📂 Sending your purchased PDFs...")
+
+    for key in owned:
+
+        await send_pdf(user_id, key, context)
 
 
 # =====================================
@@ -324,11 +469,15 @@ async def button_handler(update, context):
 
     if data == "buy_all":
 
+        await check_past_purchases(user_id, context)
+
         if has_all_access(user_id):
 
             await query.message.reply_text(
-                "✅ You already have access to all sections!"
+                "✅ You already have access to all sections! Sending your PDFs..."
             )
+
+            await send_all_pdfs(user_id, context)
 
             return
 
@@ -345,8 +494,10 @@ async def button_handler(update, context):
         if is_purchased(user_id, data):
 
             await query.message.reply_text(
-                "✅ You already own this section."
+                "✅ You already own this section. Sending your PDF..."
             )
+
+            await send_pdf(user_id, data, context)
 
             return
 
@@ -401,11 +552,15 @@ your premium PDF on Telegram.
         if section not in SECTIONS:
             return
 
+        await check_past_purchases(user_id, context)
+
         if is_purchased(user_id, section):
 
             await query.message.reply_text(
-                "✅ Already purchased!"
+                "✅ Already purchased! Sending your PDF..."
             )
+
+            await send_pdf(user_id, section, context)
 
             return
 
@@ -526,25 +681,14 @@ async def successful_payment(update, context):
 
             return
 
-        db.execute(
-            """
-            INSERT INTO payments
-            VALUES (?, ?, ?, ?)
-            """,
-            (charge_id, user_id, section, expected_price)
-        )
+        # A database problem must never stop a paid PDF from being sent.
+        try:
 
-        if section == "all":
+            record_payment(charge_id, user_id, section, expected_price)
 
-            for key in SECTIONS:
+        except Exception:
 
-                purchase_section(user_id, key)
-
-        else:
-
-            purchase_section(user_id, section)
-
-        db.commit()
+            logging.exception("Saving payment %s failed", charge_id)
 
         await update.message.reply_text(
             """
@@ -558,11 +702,11 @@ async def successful_payment(update, context):
 
         if section == "all":
 
-            await send_all_pdfs(user_id, context)
+            delivered = await send_all_pdfs(user_id, context)
 
         else:
 
-            await send_pdf(user_id, section, context)
+            delivered = await send_pdf(user_id, section, context)
 
         await update.message.reply_text(
             """
@@ -585,6 +729,7 @@ User ID: {user_id}
 Product: {section}
 Amount: {expected_price} Stars
 Payment: Verified
+PDF delivered: {"Yes" if delivered else "NO - use /resend"}
 """
             )
 
@@ -593,7 +738,7 @@ Payment: Verified
         logging.exception("Payment processing failed")
 
         await update.message.reply_text(
-            "Payment received, but delivery needs support assistance. Please contact the administrator."
+            "Payment received, but delivery needs support assistance. Send /restore to get your PDF."
         )
 
 
@@ -679,7 +824,7 @@ async def resend(update, context):
 async def support(update, context):
 
     await update.message.reply_text(
-        "📞 ONEZYRA SUPPORT\n\nContact the administrator for help."
+        "📞 ONEZYRA SUPPORT\n\nPaid but did not get your PDF? Send /restore\n\nFor anything else, contact the administrator."
     )
 
 
@@ -707,6 +852,10 @@ def main():
 
     app.add_handler(
         CommandHandler("resend", resend)
+    )
+
+    app.add_handler(
+        CommandHandler("restore", restore)
     )
 
     app.add_handler(
