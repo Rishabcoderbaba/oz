@@ -24,7 +24,7 @@ from telegram.ext import (
 # CONFIGURATION
 # =====================================
 
-BOT_TOKEN = "9144733180:AAHs3eQAfvc38gaXCTdIczG21QYzYzYC6x0"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip() or "9144733180:AAHs3eQAfvc38gaXCTdIczG21QYzYzYC6x0"
 
 ADMIN_ID = 0
 
