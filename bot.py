@@ -1,7 +1,9 @@
 
 import os
+import time
 import sqlite3
 import logging
+from datetime import datetime, timezone
 
 from telegram import (
     Update,
@@ -30,6 +32,10 @@ ADMIN_ID = 0
 
 SECTION_PRICE = 100
 ALL_ACCESS_PRICE = 250
+
+# Monthly membership, paid as a Telegram Stars subscription.
+MEMBERSHIP_PRICE = 899
+MEMBERSHIP_PERIOD = 30 * 24 * 60 * 60  # Telegram only allows 30 days
 
 logging.basicConfig(level=logging.INFO)
 
@@ -69,6 +75,14 @@ payment_columns = [
 
 if "section" not in payment_columns:
     db.execute("ALTER TABLE payments ADD COLUMN section TEXT")
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS memberships (
+    user_id INTEGER PRIMARY KEY,
+    expires_at INTEGER,
+    joined_at INTEGER
+)
+""")
 
 db.commit()
 
@@ -178,12 +192,159 @@ def has_all_access(user_id):
 
 
 # =====================================
+# MEMBERSHIP
+# =====================================
+
+def membership_expiry(user_id):
+
+    row = db.execute(
+        "SELECT expires_at FROM memberships WHERE user_id=?",
+        (user_id,)
+    ).fetchone()
+
+    return row[0] if row else None
+
+
+def is_member(user_id):
+
+    expires = membership_expiry(user_id)
+
+    return bool(expires and expires > time.time())
+
+
+def save_membership(user_id, expires_at):
+
+    db.execute(
+        """
+        INSERT INTO memberships (user_id, expires_at, joined_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at
+        """,
+        (user_id, int(expires_at), int(time.time()))
+    )
+
+    db.commit()
+
+
+def fmt_date(ts):
+
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%d %b %Y")
+
+
+MEMBERSHIP_TEXT = f"""
+👑 ONEZYRA MEMBERSHIP
+
+Ek membership, chaaron sections ka poora access:
+
+💼 High Paying Jobs
+💸 Easy Ways to Earn
+🏦 Loan Guide
+🎓 Courses & Skills
+
+📅 Har week naya content:
+• Naye earning apps
+• Nayi jobs
+• Naye courses
+• Updated loan jaankari
+
+━━━━━━━━━━━━━━━━━━
+
+⭐ Price: {MEMBERSHIP_PRICE} Stars / month
+(Regular price: 999 Stars)
+
+Har mahine Telegram Stars se apne aap renew hota hai.
+Cancel kabhi bhi kar sakte ho: Telegram Settings → My Stars.
+"""
+
+
+async def show_membership(chat_id, user_id, context, edit_query=None):
+
+    if is_member(user_id):
+
+        text = (
+            "👑 You are an ONEZYRA Member!\n\n"
+            f"✅ Active till: {fmt_date(membership_expiry(user_id))}\n\n"
+            "Saare sections unlocked hain, aur har week naya content yahin aayega."
+        )
+
+        keyboard = [[InlineKeyboardButton("⬅️ BACK", callback_data="home")]]
+
+    else:
+
+        text = MEMBERSHIP_TEXT
+
+        keyboard = [
+            [InlineKeyboardButton(
+                f"👑 JOIN – {MEMBERSHIP_PRICE} ⭐ / MONTH",
+                callback_data="buy_member"
+            )],
+            [InlineKeyboardButton("⬅️ BACK", callback_data="home")]
+        ]
+
+    markup = InlineKeyboardMarkup(keyboard)
+
+    if edit_query is not None:
+        await edit_query.edit_message_text(text, reply_markup=markup)
+    else:
+        await context.bot.send_message(chat_id, text, reply_markup=markup)
+
+
+async def send_membership_invoice(chat_id, context):
+
+    # Subscriptions can only be paid through an invoice link.
+    link = await context.bot.create_invoice_link(
+
+        title="ONEZYRA Membership",
+
+        description="All 4 sections + new content every week. Renews monthly.",
+
+        payload=f"onezyra:{chat_id}:member",
+
+        provider_token="",
+
+        currency="XTR",
+
+        prices=[LabeledPrice("ONEZYRA Membership", MEMBERSHIP_PRICE)],
+
+        subscription_period=MEMBERSHIP_PERIOD
+
+    )
+
+    await context.bot.send_message(
+
+        chat_id,
+
+        f"👑 ONEZYRA Membership: {MEMBERSHIP_PRICE} ⭐ / month\n\n"
+        "Neeche button dabao aur Telegram Stars se payment karo.",
+
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"⭐ PAY {MEMBERSHIP_PRICE} STARS", url=link)
+        ]])
+
+    )
+
+
+async def membership_command(update, context):
+
+    user = update.effective_user
+
+    await show_membership(user.id, user.id, context)
+
+
+# =====================================
 # MAIN MENU
 # =====================================
 
 def main_menu(user_id):
 
-    keyboard = []
+    if is_member(user_id):
+        member_label = "👑 MEMBERSHIP | ✅ ACTIVE"
+    else:
+        member_label = f"👑 MEMBERSHIP – {MEMBERSHIP_PRICE} ⭐ / MONTH"
+
+    keyboard = [[
+        InlineKeyboardButton(member_label, callback_data="member")
+    ]]
 
     for key, section in SECTIONS.items():
 
@@ -200,7 +361,7 @@ def main_menu(user_id):
 
     keyboard.append([
         InlineKeyboardButton(
-            "👑 UNLOCK ALL - 250 ⭐",
+            "🔓 UNLOCK ALL (ONE-TIME) - 250 ⭐",
             callback_data="buy_all"
         )
     ])
@@ -215,6 +376,17 @@ def main_menu(user_id):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user = update.effective_user
+
+    # Visitors from the website form arrive with /start membership.
+    if context.args and context.args[0].lower() in ("membership", "member"):
+
+        await update.message.reply_text(
+            f"🔥 Welcome to ONEZYRA, {user.first_name}!"
+        )
+
+        await show_membership(user.id, user.id, context)
+
+        return
 
     await update.message.reply_text(
 
@@ -234,8 +406,11 @@ Your Career & Earning Platform.
 
 ━━━━━━━━━━━━━━━━━━
 
+👑 MEMBERSHIP: 899 STARS / MONTH
+(all sections + new content every week)
+
 ⭐ INDIVIDUAL ACCESS: 100 STARS
-👑 ALL ACCESS: 250 STARS
+🔓 ALL ACCESS (ONE-TIME): 250 STARS
 
 Choose your section below.
 """,
@@ -467,6 +642,26 @@ async def button_handler(update, context):
 
         return
 
+    if data == "member":
+
+        await show_membership(user_id, user_id, context, edit_query=query)
+
+        return
+
+    if data == "buy_member":
+
+        if is_member(user_id):
+
+            await query.message.reply_text(
+                f"✅ You are already a member till {fmt_date(membership_expiry(user_id))}."
+            )
+
+            return
+
+        await send_membership_invoice(user_id, context)
+
+        return
+
     if data == "buy_all":
 
         await check_past_purchases(user_id, context)
@@ -600,6 +795,10 @@ async def precheckout(update, context):
 
             expected_price = ALL_ACCESS_PRICE
 
+        elif section == "member":
+
+            expected_price = MEMBERSHIP_PRICE
+
         elif section in SECTIONS:
 
             expected_price = SECTION_PRICE
@@ -654,6 +853,10 @@ async def successful_payment(update, context):
 
             expected_price = ALL_ACCESS_PRICE
 
+        elif section == "member":
+
+            expected_price = MEMBERSHIP_PRICE
+
         elif section in SECTIONS:
 
             expected_price = SECTION_PRICE
@@ -678,6 +881,12 @@ async def successful_payment(update, context):
             await update.message.reply_text(
                 "This payment was already processed."
             )
+
+            return
+
+        if section == "member":
+
+            await membership_paid(update, context, payment, charge_id)
 
             return
 
@@ -739,6 +948,71 @@ PDF delivered: {"Yes" if delivered else "NO - use /resend"}
 
         await update.message.reply_text(
             "Payment received, but delivery needs support assistance. Send /restore to get your PDF."
+        )
+
+
+async def membership_paid(update, context, payment, charge_id):
+
+    """First membership payment or a monthly renewal."""
+
+    user_id = update.effective_user.id
+
+    expires = payment.subscription_expiration_date
+    expires = int(expires.timestamp()) if expires else int(time.time()) + MEMBERSHIP_PERIOD
+
+    try:
+
+        db.execute(
+            """
+            INSERT OR IGNORE INTO payments
+            (charge_id, user_id, section, amount)
+            VALUES (?, ?, ?, ?)
+            """,
+            (charge_id, user_id, "member", MEMBERSHIP_PRICE)
+        )
+
+        save_membership(user_id, expires)
+
+        for key in SECTIONS:
+            purchase_section(user_id, key)
+
+    except Exception:
+
+        logging.exception("Saving membership %s failed", charge_id)
+
+    if payment.is_recurring and not payment.is_first_recurring:
+
+        await update.message.reply_text(
+            f"👑 Membership renewed! Active till {fmt_date(expires)}.\n"
+            "Is week ka naya content jaldi aa raha hai."
+        )
+
+        return
+
+    await update.message.reply_text(
+        f"""
+🎉 WELCOME TO ONEZYRA MEMBERSHIP!
+
+✅ Active till: {fmt_date(expires)}
+
+📂 Sending all 4 section PDFs...
+Har week naya content yahin milega.
+"""
+    )
+
+    delivered = await send_all_pdfs(user_id, context)
+
+    await update.message.reply_text(
+        "🚀 Thank you for joining ONEZYRA!",
+        reply_markup=main_menu(user_id)
+    )
+
+    if ADMIN_ID:
+
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"👑 NEW MEMBER\n\nUser ID: {user_id}\nAmount: {MEMBERSHIP_PRICE} Stars\n"
+            f"Active till: {fmt_date(expires)}\nPDFs delivered: {'Yes' if delivered else 'NO'}"
         )
 
 
@@ -856,6 +1130,10 @@ def main():
 
     app.add_handler(
         CommandHandler("restore", restore)
+    )
+
+    app.add_handler(
+        CommandHandler("membership", membership_command)
     )
 
     app.add_handler(
