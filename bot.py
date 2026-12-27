@@ -328,6 +328,8 @@ async def membership_command(update, context):
 
     user = update.effective_user
 
+    await check_past_purchases(user.id, context)
+
     await show_membership(user.id, user.id, context)
 
 
@@ -534,6 +536,7 @@ async def restore_purchases(user_id, context):
 
     paid = {}
     refunded = set()
+    member_until = 0
     offset = 0
 
     while True:
@@ -561,6 +564,19 @@ async def restore_purchases(user_id, context):
                 and len(parts) == 3
                 and parts[0] == "onezyra"
                 and parts[1] == str(user_id)
+                and parts[2] == "member"
+            ):
+                # Each membership payment covers 30 days from its date.
+                until = int(tx.date.timestamp()) + MEMBERSHIP_PERIOD
+                member_until = max(member_until, until)
+                continue
+
+            if (
+                buyer is not None
+                and buyer.id == user_id
+                and len(parts) == 3
+                and parts[0] == "onezyra"
+                and parts[1] == str(user_id)
                 and (parts[2] == "all" or parts[2] in SECTIONS)
             ):
                 paid[tx.id] = (parts[2], tx.amount)
@@ -575,6 +591,13 @@ async def restore_purchases(user_id, context):
         if charge_id not in refunded:
 
             record_payment(charge_id, user_id, section, amount)
+
+    if member_until > time.time() and member_until > (membership_expiry(user_id) or 0):
+
+        save_membership(user_id, member_until)
+
+        for key in SECTIONS:
+            purchase_section(user_id, key)
 
 
 async def check_past_purchases(user_id, context):
@@ -644,11 +667,15 @@ async def button_handler(update, context):
 
     if data == "member":
 
+        await check_past_purchases(user_id, context)
+
         await show_membership(user_id, user_id, context, edit_query=query)
 
         return
 
     if data == "buy_member":
+
+        await check_past_purchases(user_id, context)
 
         if is_member(user_id):
 
