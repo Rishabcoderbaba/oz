@@ -121,6 +121,54 @@ SECTIONS = {
 
 
 # =====================================
+# SECTION CHANNELS
+# =====================================
+
+# Fixed invite links, used until a channel is set up for one-time links.
+# Kept in Railway variables (never in this public repo), e.g. CHANNEL_LINK_JOBS.
+CHANNEL_LINKS = {
+    key: os.environ.get(f"CHANNEL_LINK_{key.upper()}", "").strip()
+    for key in ("jobs", "earn", "loan", "courses", "all")
+}
+
+# Channel IDs (like -1001234567890). Fill these in, or set CHANNEL_ID_JOBS etc.
+# in Railway, or post "/setup jobs" in the channel with the bot as admin.
+CHANNEL_IDS = {
+    "jobs": os.environ.get("CHANNEL_ID_JOBS", "").strip(),
+    "earn": os.environ.get("CHANNEL_ID_EARN", "").strip(),
+    "loan": os.environ.get("CHANNEL_ID_LOAN", "").strip(),
+    "courses": os.environ.get("CHANNEL_ID_COURSES", "").strip(),
+    "all": os.environ.get("CHANNEL_ID_ALL", "").strip(),
+}
+
+ALL_CHANNEL_NAME = "👑 ONEZYRA All Access"
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS channels (
+    section TEXT PRIMARY KEY,
+    chat_id INTEGER
+)
+""")
+
+db.commit()
+
+
+def channel_id(section):
+
+    row = db.execute(
+        "SELECT chat_id FROM channels WHERE section=?",
+        (section,)
+    ).fetchone()
+
+    if row:
+        return row[0]
+
+    value = CHANNEL_IDS.get(section) or ""
+
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+# =====================================
 # DATABASE FUNCTIONS
 # =====================================
 
@@ -333,6 +381,41 @@ async def membership_command(update, context):
     await show_membership(user.id, user.id, context)
 
 
+async def show_section_offer(user_id, section, context):
+
+    """Offer for a section the visitor picked on the website."""
+
+    if section == "all":
+
+        text = (
+            "🔓 ALL 4 SECTIONS (ONE-TIME)\n\n"
+            "💼 High Paying Jobs\n💸 Easy Ways to Earn\n🏦 Loan Guide\n🎓 Courses & Skills\n\n"
+            f"⭐ One-time: {ALL_ACCESS_PRICE} Stars\n"
+            f"👑 Ya membership: {MEMBERSHIP_PRICE} Stars / month (har week naya content)"
+        )
+
+        buy = [InlineKeyboardButton(f"🔓 BUY ALL - {ALL_ACCESS_PRICE} STARS", callback_data="buy_all")]
+
+    else:
+
+        text = (
+            f"{SECTIONS[section]['name']}\n\n"
+            f"⭐ One-time: {SECTION_PRICE} Stars\n"
+            "Payment ke baad aapko is section ka private channel link milega.\n\n"
+            f"👑 Saare 4 sections chahiye? Membership: {MEMBERSHIP_PRICE} Stars / month"
+        )
+
+        buy = [InlineKeyboardButton(f"⭐ BUY FOR {SECTION_PRICE} STARS", callback_data=f"buy_{section}")]
+
+    keyboard = [
+        buy,
+        [InlineKeyboardButton(f"👑 MEMBERSHIP - {MEMBERSHIP_PRICE} ⭐ / MONTH", callback_data="member")],
+        [InlineKeyboardButton("🏠 MAIN MENU", callback_data="home")],
+    ]
+
+    await context.bot.send_message(user_id, text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+
 # =====================================
 # MAIN MENU
 # =====================================
@@ -379,8 +462,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user = update.effective_user
 
+    arg = context.args[0].lower() if context.args else ""
+
+    # Website form: /start jobs (one section) or /start all (one-time, all four).
+    if arg in SECTIONS or arg == "all":
+
+        await update.message.reply_text(
+            f"🔥 Welcome to ONEZYRA, {user.first_name}!"
+        )
+
+        await show_section_offer(user.id, arg, context)
+
+        return
+
     # Visitors from the website form arrive with /start membership.
-    if context.args and context.args[0].lower() in ("membership", "member"):
+    if arg in ("membership", "member"):
 
         await update.message.reply_text(
             f"🔥 Welcome to ONEZYRA, {user.first_name}!"
@@ -465,9 +561,12 @@ async def send_invoice(chat_id, section, context):
 # SEND PDF
 # =====================================
 
-async def send_pdf(chat_id, section, context):
+async def send_pdf(chat_id, section, context, with_link=True):
 
     name = SECTIONS[section]["name"]
+
+    if with_link:
+        await send_channel_link(chat_id, section, context)
 
     filepath = os.path.join(BASE_DIR, SECTIONS[section]["file"])
 
@@ -515,13 +614,110 @@ Thank you for purchasing!
     return False
 
 
+async def send_channel_link(chat_id, section, context):
+
+    """Send the buyer a link to the section's private channel."""
+
+    name = ALL_CHANNEL_NAME if section == "all" else SECTIONS[section]["name"]
+    link = None
+    cid = channel_id(section)
+
+    if cid:
+
+        try:
+
+            invite = await context.bot.create_chat_invite_link(
+                chat_id=cid,
+                member_limit=1,
+                name=f"{section}-{chat_id}"[:32]
+            )
+
+            link = invite.invite_link
+
+        except Exception:
+
+            logging.exception("Could not create invite link for %s", section)
+
+    if not link:
+        link = CHANNEL_LINKS.get(section)
+
+    if not link:
+        logging.error("No channel set up for %s: add CHANNEL_LINK_%s or /setup", section, section.upper())
+        return False
+
+    try:
+
+        await context.bot.send_message(
+            chat_id,
+            f"🔓 {name}\n\nAapka private channel ready hai. Neeche button dabao aur join karo:",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(f"➡️ JOIN {name}", url=link)
+            ]])
+        )
+
+        return True
+
+    except Exception:
+
+        logging.exception("Could not send channel link to %s", chat_id)
+
+        return False
+
+
+async def setup_channel(update, context):
+
+    """An admin posts "/setup jobs" in a section channel to link it."""
+
+    post = update.channel_post
+
+    parts = (post.text or "").split()
+
+    section = parts[1].lower() if len(parts) > 1 else ""
+
+    section = {"loans": "loan", "course": "courses", "job": "jobs"}.get(section, section)
+
+    if section not in SECTIONS and section != "all":
+
+        await post.reply_text("Use: /setup jobs | earn | loan | courses | all")
+
+        return
+
+    db.execute(
+        "INSERT OR REPLACE INTO channels (section, chat_id) VALUES (?, ?)",
+        (section, post.chat_id)
+    )
+
+    db.commit()
+
+    try:
+        await post.delete()
+    except Exception:
+        pass
+
+    await context.bot.send_message(
+        post.chat_id,
+        f"✅ Channel linked to {ALL_CHANNEL_NAME if section == 'all' else SECTIONS[section]['name']}.\n"
+        f"Channel ID: {post.chat_id}\n\n"
+        "Buyers will now get a one-time join link. "
+        "Send this ID to your developer so it is kept after a redeploy."
+    )
+
+
 async def send_all_pdfs(chat_id, context):
+
+    # All access and members get the one combined channel, if it is set up.
+    has_all_channel = bool(channel_id("all") or CHANNEL_LINKS.get("all"))
+
+    if has_all_channel:
+        await send_channel_link(chat_id, "all", context)
 
     results = []
 
     for section in SECTIONS:
 
-        results.append(await send_pdf(chat_id, section, context))
+        results.append(
+            await send_pdf(chat_id, section, context, with_link=not has_all_channel)
+        )
 
     return all(results)
 
@@ -734,8 +930,15 @@ async def button_handler(update, context):
 
             [
                 InlineKeyboardButton(
-                    "👑 BUY ALL - 250 STARS",
+                    "🔓 BUY ALL (ONE-TIME) - 250 STARS",
                     callback_data="buy_all"
+                )
+            ],
+
+            [
+                InlineKeyboardButton(
+                    f"👑 MEMBERSHIP - {MEMBERSHIP_PRICE} ⭐ / MONTH",
+                    callback_data="member"
                 )
             ],
 
@@ -1161,6 +1364,13 @@ def main():
 
     app.add_handler(
         CommandHandler("membership", membership_command)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.CHANNEL_POST & filters.Regex(r"^/setup\b"),
+            setup_channel
+        )
     )
 
     app.add_handler(
